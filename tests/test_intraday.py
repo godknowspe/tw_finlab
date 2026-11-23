@@ -192,3 +192,63 @@ def test_call_budget_survives_rebuilding_the_service_after_a_reconnect():
     with pytest.raises(RateLimited):
         IntradayService(FakeApi(), gate=gate, today=lambda: day).get("1102")        # the 4th kbars call today is refused
     assert shared_gate() is shared_gate()                                           # the default is one gate per process
+
+
+class StaleApi(FakeApi):
+    """kbars returns whatever the test sets, so a stalled push stream can be repaired by a refetch."""
+    def __init__(self):
+        super().__init__()
+        self.rows = [("2026-11-13 09:01:00", 100, 100, 100, 100, 5)]
+
+    def kbars(self, contract, start, end):
+        self.kbars_calls += 1
+        return kb(self.rows)
+
+
+def test_a_silent_push_stream_is_repaired_by_a_rate_limited_refetch():
+    from src.services.intraday import IntradayService
+    clock = [datetime.datetime(2026, 11, 13, 9, 5, 0)]
+    api = StaleApi()
+    svc = IntradayService(api, gate=CallGate(budget=1000, daily=1000), today=lambda: clock[0].date(), now=lambda: clock[0])
+    bars = svc.get("0050")
+    assert api.kbars_calls == 1 and bars.frame().index[-1] == pd.Timestamp("2026-11-13 09:00")
+    # the stream goes quiet: 12 minutes later the last bar is still 09:00, and the broker has newer minutes
+    clock[0] = datetime.datetime(2026, 11, 13, 9, 17, 0)
+    api.rows += [("2026-11-13 09:02:00", 100, 102, 100, 102, 5), ("2026-11-13 09:16:00", 102, 105, 102, 105, 7)]
+    svc.get("0050")
+    assert api.kbars_calls == 2 and bars.frame().index[-1] == pd.Timestamp("2026-11-13 09:15")        # gap filled
+    svc.get("0050"); svc.get("0050")
+    assert api.kbars_calls == 2                                                                         # healthy again: no more calls
+    clock[0] = datetime.datetime(2026, 11, 13, 9, 40, 0)
+    svc.get("0050")                                                                                     # quiet 24 min but refetched < 60 s ago? no: 23 min ago, so allowed once
+    assert api.kbars_calls == 3
+    svc.get("0050"); svc.get("0050")
+    assert api.kbars_calls == 3                                                                         # never more than one repair per minute
+
+
+def test_no_repair_outside_the_session_or_when_the_stream_is_current():
+    from src.services.intraday import IntradayService
+    clock = [datetime.datetime(2026, 11, 13, 14, 30, 0)]                                                # after the close
+    api = StaleApi()
+    svc = IntradayService(api, gate=CallGate(budget=1000, daily=1000), today=lambda: clock[0].date(), now=lambda: clock[0])
+    svc.get("0050"); svc.get("0050")
+    assert api.kbars_calls == 1
+
+
+def test_repair_replaces_minutes_built_from_a_partial_stream_but_keeps_the_current_minute():
+    b = IntradayBars()
+    b.add_tick("2026-11-13 09:03:50", 105.0, 1)                    # the stream came back mid-minute: only the tail of 09:03 is known
+    b.add_tick("2026-11-13 09:10:05", 110.0, 2)                    # the current minute, still forming
+    fresh = bars_from_kbars(kb([("2026-11-13 09:04:00", 100, 108, 99, 105, 40),      # the full 09:03 minute from the broker
+                                ("2026-11-13 09:11:00", 109, 109, 109, 109, 9)]))      # broker's copy of 09:10, built before our last tick
+    b.merge_backfill(fresh, current_minute=pd.Timestamp("2026-11-13 09:10"))
+    df = b.frame()
+    assert df.loc[pd.Timestamp("2026-11-13 09:03")].to_dict() == {"open": 100.0, "high": 108.0, "low": 99.0, "close": 105.0, "volume": 40_000.0}
+    assert df.loc[pd.Timestamp("2026-11-13 09:10")]["close"] == 110.0       # the forming minute keeps the live value
+
+
+def test_backfill_drops_minutes_after_the_close_but_keeps_the_closing_auction():
+    k = kb([("2026-11-13 13:30:00", 100, 100, 100, 100, 5),        # the 13:29 minute, ends at the 13:30 close
+            ("2026-11-13 13:31:00", 100, 100, 100, 100, 7),        # the closing-auction print, stamped 13:30
+            ("2026-11-13 13:33:00", 100, 100, 100, 100, 9)])       # after the close: must never become a bar
+    assert [t.strftime("%H:%M") for t in bars_from_kbars(k)] == ["13:29", "13:30"]

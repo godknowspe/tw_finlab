@@ -19,6 +19,11 @@ KBARS_PER_DAY = 100          # of Shioaji's 270
 MAX_SUBSCRIPTIONS = 10       # of Shioaji's 200: each chart view holds one
 
 OPEN, CLOSE = datetime.time(9, 0), datetime.time(13, 30)
+# A push stream can go silent without any error (an index quote stopped at 11:05 while the
+# stocks kept ticking). If the newest bar is older than this during the session, refetch the
+# day once; at most one repair per symbol per REPAIR_EVERY_S, and always through the call gate.
+STALE_AFTER_S = {"index": 90, "stock": 300}      # an index is quoted every ~5 s; a thin stock may not trade for minutes
+REPAIR_EVERY_S = 60
 
 
 class RateLimited(RuntimeError):
@@ -82,6 +87,8 @@ def bars_from_kbars(kbars: dict, index: bool = False) -> "OrderedDict[pd.Timesta
         if not (float(amounts[n]) if index and amounts is not None else v):
             continue
         start = _minute(pd.Timestamp(ts) - pd.Timedelta(minutes=1))
+        if start.time() > CLOSE:               # the broker keeps stamping flat copies of the close after 13:30
+            continue
         out[start] = {"open": float(o), "high": float(h), "low": float(l), "close": float(c), "volume": vol}
     return out
 
@@ -120,6 +127,26 @@ class IntradayBars:
             else:
                 b["high"], b["low"], b["close"] = max(b["high"], price), min(b["low"], price), price
                 b["volume"] += lots * 1000
+
+    def newest(self):
+        with self._lock:
+            return next(reversed(self.bars)) if self.bars else None
+
+    def merge_backfill(self, fresh, current_minute=None) -> int:
+        """Repair from a refetched day. The broker's minute is complete, while one we built from a
+        stream that went quiet may hold only its tail, so the refetched minute wins; only the
+        minute still forming keeps the live value. Returns how many minutes were added or replaced."""
+        with self._lock:
+            added = 0
+            for k, v in fresh.items():
+                if current_minute is not None and k == current_minute and k in self.bars:
+                    continue
+                if self.bars.get(k) != v:
+                    added += 1
+                self.bars[k] = v
+            self.bars = OrderedDict(sorted(self.bars.items()))
+            self._amount_seen = max(self._amount_seen, sum(b["volume"] for b in self.bars.values()))
+            return added
 
     def add_quote(self, ts, price: float, amount: float):
         """Index quote: the price is the close at `ts`; `amount` is the cumulative traded amount
@@ -162,8 +189,9 @@ def resample(df: pd.DataFrame, minutes: int) -> pd.DataFrame:
 class IntradayService:
     """Owns the Shioaji tick subscriptions. `api` is a logged-in shioaji.Shioaji."""
 
-    def __init__(self, api, gate: CallGate = None, today=datetime.date.today):
-        self.api, self.gate, self.today = api, gate or shared_gate(), today
+    def __init__(self, api, gate: CallGate = None, today=datetime.date.today, now=datetime.datetime.now):
+        self.api, self.gate, self.today, self.now = api, gate or shared_gate(), today, now
+        self._repaired = {}                    # code -> when the last repair refetch was made
         self._symbols = OrderedDict()          # code -> IntradayBars, oldest first
         self._lock = threading.Lock()
         api.set_on_tick_stk_v1_callback(self._on_tick)
@@ -195,6 +223,7 @@ class IntradayService:
             bars = self._symbols.get(code)
             if bars is not None and bars.day == self.today():
                 self._symbols.move_to_end(code)
+                self._repair_if_stale(code, bars)
                 return bars
             contract = self._contract(code)
             if not contract:
@@ -211,6 +240,32 @@ class IntradayService:
                 old, _ = self._symbols.popitem(last=False)
                 self._unsubscribe(old)
             return bars
+
+    def _repair_if_stale(self, code: str, bars: "IntradayBars"):
+        now = self.now()
+        if not (OPEN <= now.time() <= CLOSE):
+            return
+        newest = bars.newest()
+        quiet = (now - newest.to_pydatetime()).total_seconds() if newest is not None else None
+        limit = STALE_AFTER_S["index" if code in INDEX_CODES else "stock"]
+        if quiet is not None and quiet <= limit:
+            return
+        last = self._repaired.get(code)
+        if last is not None and (now - last).total_seconds() < REPAIR_EVERY_S:
+            return
+        self._repaired[code] = now
+        contract = self._contract(code)
+        if not contract:
+            return
+        try:
+            self.gate.acquire("kbars")
+        except RateLimited:
+            return
+        today = self.today().isoformat()
+        k = self.api.kbars(contract, start=today, end=today)
+        fresh = bars_from_kbars({**k}, index=code in INDEX_CODES)
+        added = bars.merge_backfill(fresh, current_minute=pd.Timestamp(now).floor("min"))
+        logger.warning(f"{code}: push stream quiet for {'?' if quiet is None else f'{quiet:.0f}s'}; refetched the day, {added} bars repaired")
 
     def _subscribe(self, contract, code: str):
         import shioaji as sj
