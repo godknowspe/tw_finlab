@@ -191,3 +191,18 @@ def test_intraday_serves_the_taiex_and_maps_cooldown_and_budget_errors(client, m
     assert client.get("/api/intraday/0050").status_code == 503
     _intraday_with(monkeypatch, [_bars_service(error=RateLimited("20 calls"))])
     assert client.get("/api/intraday/0050").status_code == 429
+
+
+def test_intraday_treats_a_generic_shioaji_session_error_as_a_dead_session(client, monkeypatch):
+    import shioaji as sj
+    msg = "contracts: transient transport failure: Session error SolClient send request api/v1/data/contracts_version, code: NotReady"
+    resets = _intraday_with(monkeypatch, [_bars_service(error=sj.ShioajiError(msg)), _bars_service()])
+    r = client.get("/api/intraday/%5ETWII")
+    assert r.status_code == 200 and len(resets) == 1               # dropped the dead session and recovered on a new one
+
+
+def test_intraday_does_not_log_in_again_for_an_unrelated_shioaji_error(client, monkeypatch):
+    import shioaji as sj
+    resets = _intraday_with(monkeypatch, [_bars_service(error=sj.ShioajiPermissionError("no permission for this contract"))])
+    r = client.get("/api/intraday/0050")
+    assert r.status_code == 503 and "no permission" in r.json()["detail"] and resets == []

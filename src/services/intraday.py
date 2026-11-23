@@ -50,6 +50,19 @@ class CallGate:
                 self._kbars += 1
 
 
+_SHARED_GATE = None
+
+
+def shared_gate() -> CallGate:
+    """One gate for the whole process. The service is rebuilt whenever the Shioaji session is
+    replaced; a gate owned by the service would forget its count each time, so repeated
+    disconnects could spend the daily kbars allowance again and again."""
+    global _SHARED_GATE
+    if _SHARED_GATE is None:
+        _SHARED_GATE = CallGate()
+    return _SHARED_GATE
+
+
 def _minute(ts) -> pd.Timestamp:
     return pd.Timestamp(ts).floor("min")
 
@@ -150,7 +163,7 @@ class IntradayService:
     """Owns the Shioaji tick subscriptions. `api` is a logged-in shioaji.Shioaji."""
 
     def __init__(self, api, gate: CallGate = None, today=datetime.date.today):
-        self.api, self.gate, self.today = api, gate or CallGate(), today
+        self.api, self.gate, self.today = api, gate or shared_gate(), today
         self._symbols = OrderedDict()          # code -> IntradayBars, oldest first
         self._lock = threading.Lock()
         api.set_on_tick_stk_v1_callback(self._on_tick)

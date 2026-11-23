@@ -112,6 +112,18 @@ def _intraday_service(db: Session) -> IntradayService:
     return _intraday["service"]
 
 
+# The native layer raises a plain ShioajiError for a dead session ("Session error ... NotReady",
+# "transient transport failure"), so the exception class alone does not tell it from a real
+# error such as a permission problem. Only these messages mean "log in again".
+_SESSION_DEAD_HINTS = ("session", "notready", "transport", "not connected", "connection", "token")
+
+
+def _session_dead(e: Exception) -> bool:
+    if isinstance(e, (sj.ShioajiConnectionError, sj.ShioajiTimeoutError, sj.TokenError)):
+        return True
+    return isinstance(e, sj.ShioajiError) and not isinstance(e, sj.ShioajiPermissionError) and any(h in str(e).lower() for h in _SESSION_DEAD_HINTS)
+
+
 def _live_bars(db: Session, sym: str):
     """The symbol's same-day bars. The Shioaji session expires overnight; when a call shows it
     died, drop it, log in again (rate-limited) and retry once. Failures are reported as 503 with
@@ -126,14 +138,15 @@ def _live_bars(db: Session, sym: str):
             raise HTTPException(status_code=404, detail=f"{sym} is not a Shioaji contract")
         except ShioajiCoolingDown as e:
             raise HTTPException(status_code=503, detail=f"Shioaji is reconnecting ({e})")
-        except (sj.ShioajiConnectionError, sj.ShioajiTimeoutError, sj.TokenError) as e:
+        except sj.ShioajiError as e:
+            if not _session_dead(e):
+                logger.warning(f"Shioaji error ({type(e).__name__}) for {sym}: {str(e)[:200]}")
+                raise HTTPException(status_code=503, detail=f"Shioaji error: {str(e)[:160]}")
             ShioajiClient().reset(_intraday["api"])
             _intraday["service"] = _intraday["api"] = None
-            logger.warning(f"Shioaji session lost ({type(e).__name__}); attempt {attempt}")
+            logger.warning(f"Shioaji session lost ({type(e).__name__}: {str(e)[:120]}); attempt {attempt}")
             if attempt == 2:
                 raise HTTPException(status_code=503, detail=f"Shioaji connection lost: {str(e)[:120]}")
-        except sj.ShioajiError as e:
-            raise HTTPException(status_code=503, detail=f"Shioaji error: {str(e)[:160]}")
 
 
 @router.get("/intraday/{stock_id}")

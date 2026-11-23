@@ -179,3 +179,16 @@ def test_index_service_subscribes_quotes_and_routes_them_by_code():
     api.idx_callback("TSE", q)
     last = bars.frame().iloc[-1]
     assert last["close"] == 101.5 and last["volume"] == 400.0           # 900 cumulative - 500 already counted
+
+
+def test_call_budget_survives_rebuilding_the_service_after_a_reconnect():
+    from src.services.intraday import IntradayService, RateLimited, shared_gate
+    day = datetime.date(2026, 11, 13)
+    gate = CallGate(budget=1000, daily=3, today=lambda: day)
+    a = FakeApi()
+    IntradayService(a, gate=gate, today=lambda: day)
+    for code in ("0050", "2330", "1101"):
+        IntradayService(FakeApi(), gate=gate, today=lambda: day).get(code)          # three fresh services, as after three dead sessions
+    with pytest.raises(RateLimited):
+        IntradayService(FakeApi(), gate=gate, today=lambda: day).get("1102")        # the 4th kbars call today is refused
+    assert shared_gate() is shared_gate()                                           # the default is one gate per process
