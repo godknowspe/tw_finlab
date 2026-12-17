@@ -23,7 +23,7 @@ import shioaji as sj
 from src.api.shioaji_api import ShioajiClient, ShioajiCoolingDown
 from src.services.intraday import INDEX_CODES, IntradayService, RateLimited, resample
 from src.services.market_data import INTRADAY, MarketDataService
-from src.services.quote_service import get_quotes, shioaji_api_if_enabled
+from src.services.quote_service import get_quotes, session_dead as _session_dead, shioaji_api_if_enabled
 from src.web import deps
 
 router = APIRouter(prefix="/api")
@@ -110,18 +110,6 @@ def _intraday_service(db: Session) -> IntradayService:
     if _intraday["api"] is not api:                      # first use, or the session was rebuilt
         _intraday["service"], _intraday["api"] = IntradayService(api), api
     return _intraday["service"]
-
-
-# The native layer raises a plain ShioajiError for a dead session ("Session error ... NotReady",
-# "transient transport failure"), so the exception class alone does not tell it from a real
-# error such as a permission problem. Only these messages mean "log in again".
-_SESSION_DEAD_HINTS = ("session", "notready", "transport", "not connected", "connection", "token")
-
-
-def _session_dead(e: Exception) -> bool:
-    if isinstance(e, (sj.ShioajiConnectionError, sj.ShioajiTimeoutError, sj.TokenError)):
-        return True
-    return isinstance(e, sj.ShioajiError) and not isinstance(e, sj.ShioajiPermissionError) and any(h in str(e).lower() for h in _SESSION_DEAD_HINTS)
 
 
 def _live_bars(db: Session, sym: str):

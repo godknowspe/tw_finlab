@@ -27,17 +27,31 @@ from src.web.routes_portfolio import router as portfolio_router
 FRONTEND_DIST = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../frontend/dist"))
 
 
+def _live_quotes(config, symbols):
+    """TW holdings from Shioaji when it is the configured realtime source (a dead session is
+    revived, not hidden behind delayed yfinance), everything else from yfinance."""
+    from src.api.shioaji_api import ShioajiClient
+    from src.services.quote_service import get_quotes, shioaji_api_if_enabled, shioaji_quotes
+    out = {}
+    if config.get_config("ds_realtime", "yfinance") == "Shioaji":
+        out = shioaji_quotes(symbols, api_factory=lambda: shioaji_api_if_enabled(config), reset=ShioajiClient().reset)
+    rest = [s for s in symbols if s not in out]
+    if rest:
+        out.update(get_quotes(rest))
+    return out
+
+
 def _export_stops(state, symbols):
-    """Trailing stops for the holdings export, computed with the same rule as the UI."""
+    """Trailing stops for the holdings export and the Telegram alerts, computed with the same
+    rule as the UI and from the same prices, so the Gist and an alert never disagree."""
     from src.data.models import get_engine, get_session
     from src.services.config_service import ConfigService
     from src.services.instrument_service import is_etf
     from src.services.market_data import MarketDataService
-    from src.services.quote_service import get_quotes
     db = get_session(get_engine())
     try:
         market, config = MarketDataService(db), ConfigService(db)
-        quotes = get_quotes(symbols)
+        quotes = _live_quotes(config, symbols)
         custom = state["settings"].get("stop_pct", {})
         out = {}
         for sym in symbols:
@@ -47,6 +61,42 @@ def _export_stops(state, symbols):
         return out
     finally:
         db.close()
+
+
+def _start_stop_alerts(store: StateStore, publisher: bool, explicit_state: str):
+    """Telegram alerts on the publishing host only; token and chat id come from the notifier's
+    secrets.json in the private data repo (never from this repo)."""
+    from src.data.models import get_engine, get_session
+    from src.domain.ledger import replay
+    from src.domain.symbols import currency_of, market_of
+    from src.services.config_service import ConfigService
+    from src.services.stop_alerts import STATE_KEY, StopAlertWorker, telegram_sender
+    if not publisher:
+        return None
+    default = os.path.join(os.path.dirname(explicit_state), "notify", "secrets.json") if explicit_state else ""
+    send = telegram_sender(os.environ.get("PORTFOLIO_NOTIFY_SECRETS") or default)
+    if send is None:
+        logger.warning("Stop alerts off: no telegram_bot_token/telegram_chat_id in the notifier secrets.json")
+        return None
+
+    def config_call(fn):
+        db = get_session(get_engine())
+        try:
+            return fn(ConfigService(db))
+        finally:
+            db.close()
+
+    def holdings():
+        return list(replay(store.snapshot()["trades"]).open_positions())
+
+    def check():
+        state, syms = store.snapshot(), holdings()
+        return (_export_stops(state, syms) if syms else {}), {s: currency_of(s) for s in syms}
+
+    return StopAlertWorker(check, send,
+                           load=lambda: config_call(lambda c: c.get_config(STATE_KEY, "")),
+                           save=lambda v: config_call(lambda c: c.set_config(STATE_KEY, v)),
+                           markets=lambda: {market_of(s) for s in holdings()})
 
 
 def _build_state() -> StateStore:
@@ -77,6 +127,9 @@ def _build_state() -> StateStore:
     sync.on_synced = exporter.poke
     sync.start(store)
     deps._status.update(git=lambda: sync.status, export=lambda: exporter.status)
+    alerts = _start_stop_alerts(store, publisher, explicit)
+    if alerts:
+        deps._status.update(alerts=lambda: alerts.status)
     if store.is_fresh:
         # A default state must never replace the remote holdings backup.
         logger.warning("Skipping startup export: no saved state yet.")

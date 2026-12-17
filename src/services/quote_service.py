@@ -29,6 +29,37 @@ def shioaji_api_if_enabled(config: ConfigService):
         return None
 
 
+# The native layer raises a plain ShioajiError for a dead session ("Session error ... NotReady",
+# "transient transport failure"), so the exception class alone does not tell it from a real
+# error such as a permission problem. Only these messages mean "log in again".
+_SESSION_DEAD_HINTS = ("session", "notready", "transport", "not connected", "connection", "token")
+
+
+def session_dead(e: Exception) -> bool:
+    import shioaji as sj
+    if isinstance(e, (sj.ShioajiConnectionError, sj.ShioajiTimeoutError, sj.TokenError)):
+        return True
+    return isinstance(e, sj.ShioajiError) and not isinstance(e, sj.ShioajiPermissionError) and any(h in str(e).lower() for h in _SESSION_DEAD_HINTS)
+
+
+def shioaji_quotes(symbols, api_factory, reset) -> Quotes:
+    """Shioaji snapshots for TW stocks (indexes have none). A dead session is reset and the
+    call retried once on a fresh one, so a caller that must be live is not silently served
+    20-minute-old yfinance prices. Any other failure is raised."""
+    wanted = [s for s in symbols if is_tw(s) and not s.startswith("^")]
+    if not wanted:
+        return {}
+    for attempt in (1, 2):
+        api = api_factory()
+        try:
+            return _shioaji_quotes(api, wanted)
+        except Exception as e:
+            if attempt == 2 or not session_dead(e):
+                raise
+            logger.warning(f"Shioaji session lost during snapshots ({str(e)[:80]}); logging in again")
+            reset(api)
+
+
 def _shioaji_quotes(api, symbols) -> Quotes:
     contracts = [c for c in (api.Contracts.Stocks.get(s) for s in symbols) if c]
     out = {}

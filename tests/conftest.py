@@ -7,7 +7,7 @@ def _isolate_portfolio_export(monkeypatch):
     # The exporter prefers PORTFOLIO_EXPORT_* env vars over the test's app_state,
     # so a developer shell with real credentials would push test data to the live gist.
     for key in list(os.environ):
-        if key.startswith("PORTFOLIO_EXPORT_"):
+        if key.startswith("PORTFOLIO_EXPORT_") or key == "PORTFOLIO_NOTIFY_SECRETS":
             monkeypatch.delenv(key)
 
     def _no_network(*args, **kwargs):
@@ -15,6 +15,7 @@ def _isolate_portfolio_export(monkeypatch):
 
     monkeypatch.setattr("requests.patch", _no_network)
     monkeypatch.setattr("requests.put", _no_network)
+    monkeypatch.setattr("requests.post", _no_network)       # Telegram: a test must never message the real chat
 
 
 
