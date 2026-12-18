@@ -68,6 +68,10 @@ def test_gate_refuses_a_burst_then_recovers_and_caps_kbars_per_day():
     g.acquire("kbars")                                             # new day, new allowance
 
 
+# Services built in tests never read the wall clock (see the stale-stream repair).
+FIXED_NOW = lambda: datetime.datetime(2026, 11, 13, 9, 1, 30)
+
+
 class FakeApi:
     def __init__(self):
         self.kbars_calls, self.subscribed, self.unsubscribed, self.callback = 0, [], [], None
@@ -96,7 +100,9 @@ def test_service_backfills_once_per_symbol_per_day_and_streams_ticks_into_the_ba
     from src.services.intraday import IntradayService
     day = [datetime.date(2026, 11, 13)]
     api = FakeApi()
-    svc = IntradayService(api, today=lambda: day[0])
+    # A fixed clock right after the backfilled bar: with the real clock, running this during
+    # market hours makes the bar look stale and triggers the repair refetch.
+    svc = IntradayService(api, today=lambda: day[0], now=lambda: datetime.datetime.combine(day[0], datetime.time(9, 1, 30)))
     for _ in range(50):
         bars = svc.get("0050")                                    # 50 chart refreshes
     assert api.kbars_calls == 1 and api.subscribed == ["0050"]
@@ -113,7 +119,7 @@ def test_service_backfills_once_per_symbol_per_day_and_streams_ticks_into_the_ba
 def test_service_caps_subscriptions_and_drops_the_oldest():
     from src.services.intraday import MAX_SUBSCRIPTIONS, IntradayService
     api = FakeApi()
-    svc = IntradayService(api, gate=CallGate(budget=1000, daily=1000), today=lambda: datetime.date(2026, 11, 13))
+    svc = IntradayService(api, gate=CallGate(budget=1000, daily=1000), today=lambda: datetime.date(2026, 11, 13), now=FIXED_NOW)
     codes = [f"{n:04d}" for n in range(1101, 1101 + MAX_SUBSCRIPTIONS + 2)]
     for c in codes:
         svc.get(c)
@@ -172,7 +178,7 @@ def test_index_backfill_uses_the_amount_column_and_keeps_minute_start_labels():
 def test_index_service_subscribes_quotes_and_routes_them_by_code():
     from src.services.intraday import IntradayService
     api = FakeApi()
-    svc = IntradayService(api, today=lambda: datetime.date(2026, 11, 13))
+    svc = IntradayService(api, today=lambda: datetime.date(2026, 11, 13), now=FIXED_NOW)
     api.kbars = lambda contract, start, end: {**kb([("2026-11-13 09:01:00", 100, 100, 100, 100, 3)]), "Amount": [500.0]}
     bars = svc.get("^TWII")
     q = type("Q", (), {"code": "IX0001", "datetime": datetime.datetime(2026, 11, 13, 9, 1, 20), "close": 101.5, "amount": 900.0})()
@@ -186,11 +192,11 @@ def test_call_budget_survives_rebuilding_the_service_after_a_reconnect():
     day = datetime.date(2026, 11, 13)
     gate = CallGate(budget=1000, daily=3, today=lambda: day)
     a = FakeApi()
-    IntradayService(a, gate=gate, today=lambda: day)
+    IntradayService(a, gate=gate, today=lambda: day, now=FIXED_NOW)
     for code in ("0050", "2330", "1101"):
-        IntradayService(FakeApi(), gate=gate, today=lambda: day).get(code)          # three fresh services, as after three dead sessions
+        IntradayService(FakeApi(), gate=gate, today=lambda: day, now=FIXED_NOW).get(code)          # three fresh services, as after three dead sessions
     with pytest.raises(RateLimited):
-        IntradayService(FakeApi(), gate=gate, today=lambda: day).get("1102")        # the 4th kbars call today is refused
+        IntradayService(FakeApi(), gate=gate, today=lambda: day, now=FIXED_NOW).get("1102")        # the 4th kbars call today is refused
     assert shared_gate() is shared_gate()                                           # the default is one gate per process
 
 
