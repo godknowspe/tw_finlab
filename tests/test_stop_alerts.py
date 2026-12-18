@@ -141,3 +141,29 @@ def test_shioaji_quotes_reset_a_dead_session_and_retry_once(monkeypatch):
     apis = iter(["dead", "fresh"])
     out = qs.shioaji_quotes(["2379"], api_factory=lambda: next(apis), reset=lambda api: resets.append(api))
     assert out == {"2379": (100.0, 99.0)} and resets == ["dead"]
+
+
+# ---- break-even alerts ------------------------------------------------------------------
+
+def test_breakeven_alert_triggers_below_break_even_and_skips_non_positive_or_disabled():
+    pos = {"2379": {"break_even": 690.0, "last": 680.0}, "0050": {"break_even": 95.0, "last": 96.0},
+           "QQQ": {"break_even": -12.0, "last": 650.0}, "VTI": {"break_even": 360.0, "last": 350.0}}
+    out = sa.breakeven_checks(pos, disabled={"VTI"})
+    assert out["2379"]["triggered"] and not out["0050"]["triggered"]
+    assert "QQQ" not in out and "VTI" not in out                     # nothing to break / switched off
+    assert out["2379"]["kind"] == "breakeven" and out["2379"]["stop_price"] == 690.0
+
+
+def test_breakeven_and_trailing_alerts_are_tracked_separately():
+    trailing = {"2379": stop(680, 688)}
+    breakeven = {"2379": {"kind": "breakeven", "stop_price": 690.0, "last": 680.0, "triggered": True, "distance_pct": -1.45}}
+    alerts, armed = sa.transitions(set(), sa.combine(trailing, breakeven))
+    assert {a["key"] for a in alerts} == {"2379", "2379:breakeven"} and armed == {"2379", "2379:breakeven"}
+    text = sa.format_alerts(alerts, {"2379": "TWD"})
+    assert "跌破兩平價" in text and "690.00" in text and "停損" in text
+
+
+def test_old_persisted_state_keeps_meaning_after_the_upgrade():
+    # entries saved before break-even alerts existed are plain symbols = trailing-stop breaches
+    alerts, armed = sa.transitions({"2379"}, sa.combine({"2379": stop(680, 688)}, {}))
+    assert alerts == [] and armed == {"2379"}

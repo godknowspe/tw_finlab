@@ -206,3 +206,16 @@ def test_intraday_does_not_log_in_again_for_an_unrelated_shioaji_error(client, m
     resets = _intraday_with(monkeypatch, [_bars_service(error=sj.ShioajiPermissionError("no permission for this contract"))])
     r = client.get("/api/intraday/0050")
     assert r.status_code == 503 and "no permission" in r.json()["detail"] and resets == []
+
+
+def test_stop_settings_api_sets_pct_and_breakeven_toggle_per_symbol(client):
+    assert client.put("/api/stops/2379", json={"pct": 6.5}).status_code == 200
+    assert client.put("/api/stops/2379", json={"pct": 6.5, "breakeven_alert": False}).status_code == 200
+    s = client.app.dependency_overrides  # noqa: F841  (state is read back through the store below)
+    from src.web import deps
+    st = deps.state().snapshot()["settings"]
+    assert st["stop_pct"]["2379"] == 6.5 and st["breakeven_alert_off"] == ["2379"]
+    client.put("/api/stops/2379", json={"pct": None, "breakeven_alert": True})
+    st = deps.state().snapshot()["settings"]
+    assert "2379" not in st.get("stop_pct", {}) and "2379" not in st.get("breakeven_alert_off", [])
+    assert client.put("/api/stops/2379", json={"pct": 150}).status_code == 422

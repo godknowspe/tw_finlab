@@ -1,4 +1,4 @@
-"""Telegram alert when a holding first falls below its trailing stop.
+"""Telegram alert when a holding first falls below its trailing stop, or below its break-even.
 
 Runs only on the publishing host (TW_FINLAB_EXPORT=1), so several hosts never send the same
 alert. A message goes out on the transition "above -> at or below" the stop line; the set of
@@ -37,11 +37,34 @@ def any_open(markets, now: datetime.datetime) -> bool:
     return False
 
 
+def breakeven_checks(positions: Dict[str, dict], disabled=()) -> Dict[str, dict]:
+    """Break-even line per holding: `positions[sym]` has `break_even` and `last`. A holding
+    whose break-even is <= 0 (realised gains already exceed what is still invested) has nothing
+    to break, and a holding switched off by the user is skipped."""
+    out = {}
+    for sym, p in positions.items():
+        be, last = p.get("break_even"), p.get("last")
+        if sym in disabled or not be or be <= 0 or not last:
+            continue
+        out[sym] = {"kind": "breakeven", "stop_price": be, "last": last, "triggered": last < be,
+                    "distance_pct": round((last / be - 1) * 100, 2)}
+    return out
+
+
+def combine(trailing: Dict[str, Optional[dict]], breakeven: Dict[str, dict]) -> Dict[str, Optional[dict]]:
+    """One map of alert lines keyed independently: a trailing stop under the bare symbol (the
+    key persisted before break-even alerts existed, so old state keeps its meaning) and a
+    break-even line under "SYM:breakeven"."""
+    out = dict(trailing)
+    out.update({f"{sym}:breakeven": line for sym, line in breakeven.items()})
+    return out
+
+
 def transitions(armed: Set[str], stops: Dict[str, Optional[dict]]) -> Tuple[List[dict], Set[str]]:
-    """New breaches to report, and the breached set to remember. Holdings no longer held, or
-    without a stop, drop out of the set."""
-    now_triggered = {s for s, st in stops.items() if st and st.get("triggered")}
-    alerts = [{"symbol": s, **stops[s]} for s in sorted(now_triggered - armed)]
+    """New breaches to report, and the breached set to remember. Lines that disappeared (sold,
+    no stop, alert switched off) drop out of the set, so they re-arm."""
+    now_triggered = {k for k, st in stops.items() if st and st.get("triggered")}
+    alerts = [{"key": k, "symbol": k.split(":")[0], **stops[k]} for k in sorted(now_triggered - armed)]
     return alerts, now_triggered
 
 
@@ -49,6 +72,9 @@ def format_alerts(alerts: List[dict], currencies: Dict[str, str]) -> str:
     lines = ["tw_finlab 停損提醒"]
     for a in alerts:
         cur = "US$" if currencies.get(a["symbol"]) == "USD" else "NT$"
+        if a.get("kind") == "breakeven":
+            lines.append(f"📉 {a['symbol']} 跌破兩平價：現價 {cur}{a['last']:.2f} < {cur}{a['stop_price']:.2f}（{a['distance_pct']:+.1f}%）")
+            continue
         label = "警示（ETF）" if a.get("kind") == "warning" else "停損"
         lines.append(f"{'⚠️' if a.get('kind') == 'warning' else '⛔'} {a['symbol']} 跌破{label}線："
                      f"現價 {cur}{a['last']:.2f} ≤ {cur}{a['stop_price']:.2f}（{a['distance_pct']:+.1f}%）")
@@ -105,13 +131,13 @@ class StopAlertWorker:
         self.status["last_check"] = datetime.datetime.now(TAIPEI).isoformat(timespec="seconds")
         if alerts and not self._send(format_alerts(alerts, currencies)):
             # Remember only what was already known; the new breaches are retried next time.
-            self._save(json.dumps(sorted(now_triggered - {a["symbol"] for a in alerts})))
+            self._save(json.dumps(sorted(now_triggered - {a["key"] for a in alerts})))
             self.status.update(state="failed", error="telegram send failed; will retry")
             return
         self._save(json.dumps(sorted(now_triggered)))
         self.status.update(state="ok", error=None, armed=sorted(now_triggered))
         for a in alerts:
-            logger.info(f"Stop alert sent: {a['symbol']} {a['last']} <= {a['stop_price']}")
+            logger.info(f"Stop alert sent: {a['key']} {a['last']} <= {a['stop_price']}")
 
     def _run(self):
         time.sleep(30)                                   # let the server finish starting

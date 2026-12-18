@@ -36,19 +36,33 @@ const stopTone = (stop) => {
   if (stop.distance_pct < 2) return 'text-yellow-500/80';
   return 'text-gray-500';
 };
-const editStop = async (pos) => {
-  const input = prompt(
-    `${pos.symbol} ${pos.stop.kind === 'warning' ? '警示' : '停損'}百分比（從近 20 日最高收盤往下）\n` +
-    `依波動率建議：${pos.stop.suggested_pct}%。留空 = 使用建議值。`,
-    pos.stop.custom ? String(pos.stop.stop_pct) : '');
-  if (input === null) return;
-  const pct = input.trim() === '' ? null : Number(input);
-  if (pct !== null && !(pct > 0 && pct < 100)) return alert('請輸入 0 到 100 之間的數字');
+// In-place editor for one holding's stop. The percentage is measured down from the recent
+// high (the line moves up with the price); the preview recomputes the line from the same high.
+const editing = ref(null);          // { symbol, pct (string), breakeven, saving, error }
+const openEditor = (pos) => {
+  editing.value = editing.value?.symbol === pos.symbol ? null : {
+    symbol: pos.symbol, pct: pos.stop.custom ? String(pos.stop.stop_pct) : '', breakeven: pos.breakeven_alert !== false,
+    saving: false, error: '',
+  };
+};
+// v-model on a number input yields a number once typed, '' when cleared: normalise here only.
+const typedPct = () => String(editing.value?.pct ?? '').trim();
+const draftPct = (pos) => (typedPct() ? Number(typedPct()) : pos.stop.suggested_pct);
+const draftValid = (pos) => { const v = draftPct(pos); return Number.isFinite(v) && v > 0 && v < 100; };
+const draftLine = (pos) => pos.stop.ref_high * (1 - draftPct(pos) / 100);
+const draftDistance = (pos) => (pos.last_price / draftLine(pos) - 1) * 100;
+const saveStop = async (pos) => {
+  const e = editing.value;
+  if (!draftValid(pos)) { e.error = '請輸入 0 到 100 之間的數字'; return; }
+  e.saving = true; e.error = '';
   try {
-    await axios.put(`/api/stops/${encodeURIComponent(pos.symbol)}`, { pct });
+    await axios.put(`/api/stops/${encodeURIComponent(pos.symbol)}`, { pct: typedPct() ? Number(typedPct()) : null, breakeven_alert: e.breakeven });
     await portfolioStore.fetchPortfolio();
-  } catch (e) {
-    alert('設定失敗: ' + apiError(e));
+    editing.value = null;
+  } catch (err) {
+    e.error = '設定失敗：' + apiError(err);
+  } finally {
+    if (editing.value) editing.value.saving = false;
   }
 };
 const fmtMoney = (v, cur) => v.toLocaleString(undefined, { maximumFractionDigits: cur === 'USD' ? 2 : 0, minimumFractionDigits: cur === 'USD' ? 2 : 0 });
@@ -239,12 +253,41 @@ const deleteTrade = async (id) => {
               </div>
             </div>
             <div v-if="pos.stop" class="basis-full mt-1.5 flex justify-between items-center text-[10px] font-mono rounded px-1.5 py-0.5"
-                 :class="stopTone(pos.stop)" @click.stop="editStop(pos)"
+                 :class="stopTone(pos.stop)" @click.stop="openEditor(pos)"
                  :title="`${pos.stop.kind === 'warning' ? 'ETF 警示線（不建議停損賣出）' : '停損線'}：近 20 日最高收盤 ${pos.stop.ref_high} 往下 ${pos.stop.stop_pct}%` +
                          `${pos.stop.custom ? '（自訂）' : '（依波動率 2.5×ATR 建議）'}。點一下可修改。`">
               <span>{{ pos.stop.kind === 'warning' ? '警示' : '停損' }} {{ pos.stop.stop_price.toFixed(2) }}
                 <span class="opacity-60">({{ pos.stop.stop_pct.toFixed(1) }}%{{ pos.stop.custom ? '*' : '' }})</span></span>
-              <span>{{ pos.stop.triggered ? (pos.stop.kind === 'warning' ? '⚠ 已跌破' : '⛔ 已觸發') : '距 ' + pos.stop.distance_pct.toFixed(1) + '%' }}</span>
+              <span>{{ pos.stop.triggered ? (pos.stop.kind === 'warning' ? '⚠ 已跌破' : '⛔ 已觸發') : '距 ' + pos.stop.distance_pct.toFixed(1) + '%' }}
+                <span v-if="pos.breakeven_alert === false" class="opacity-50" title="已關閉跌破兩平價的通知"> · 兩平通知關</span></span>
+            </div>
+            <div v-if="editing?.symbol === pos.symbol && pos.stop" class="basis-full mt-1.5 rounded border border-gray-700 bg-black/40 p-2 text-[10px] cursor-default"
+                 @click.stop>
+              <div class="flex items-center gap-2">
+                <span class="text-gray-400">從近 20 日高點 {{ pos.stop.ref_high.toFixed(2) }} 往下</span>
+                <input v-model="editing.pct" type="number" step="0.5" min="0.5" max="99" :placeholder="pos.stop.suggested_pct.toFixed(1)"
+                       class="w-16 bg-black border border-gray-600 rounded px-1.5 py-0.5 text-white font-mono" @keyup.enter="saveStop(pos)" @keyup.esc="editing = null">
+                <span class="text-gray-400">%</span>
+                <button @click="editing.pct = ''" class="ml-auto text-blue-400 hover:text-blue-300" :title="`依波動率（2.5×ATR）的建議值 ${pos.stop.suggested_pct}%`">用建議值 {{ pos.stop.suggested_pct.toFixed(1) }}%</button>
+              </div>
+              <div v-if="draftValid(pos)" class="mt-1.5 font-mono text-gray-300">
+                {{ pos.stop.kind === 'warning' ? '警示' : '停損' }}價 {{ draftLine(pos).toFixed(2) }}
+                <span :class="draftDistance(pos) <= 0 ? 'text-text-red' : 'text-gray-500'">（距現價 {{ draftDistance(pos).toFixed(1) }}%{{ draftDistance(pos) <= 0 ? '，會立刻觸發' : '' }}）</span>
+              </div>
+              <div v-if="draftValid(pos) && draftPct(pos) < pos.stop.suggested_pct" class="mt-1 text-yellow-500/90">
+                比這檔的正常波動（建議 {{ pos.stop.suggested_pct.toFixed(1) }}%）還緊，容易被日常震盪洗出場。
+              </div>
+              <label class="mt-2 flex items-center gap-1.5 text-gray-300 select-none cursor-pointer">
+                <input type="checkbox" v-model="editing.breakeven">
+                跌破兩平價 {{ pos.break_even > 0 ? pos.break_even.toFixed(2) : '' }} 時也通知
+                <span v-if="pos.break_even <= 0" class="text-gray-500">（已實現獲利超過投入，兩平價 ≤ 0，不會觸發）</span>
+              </label>
+              <div class="mt-2 flex items-center gap-2">
+                <span v-if="editing.error" class="text-red-400">{{ editing.error }}</span>
+                <button @click="editing = null" class="ml-auto px-2 py-0.5 rounded text-gray-400 hover:text-white">取消</button>
+                <button @click="saveStop(pos)" :disabled="editing.saving" class="px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-40">
+                  {{ editing.saving ? '儲存中…' : '儲存' }}</button>
+              </div>
             </div>
           </div>
         </template>

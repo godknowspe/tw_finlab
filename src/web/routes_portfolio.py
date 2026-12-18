@@ -97,7 +97,9 @@ def get_portfolio(db: Session = Depends(deps.get_db)):
 def attach_stops(positions, state, market, config):
     """Add a trailing stop to each position: a stop-loss for stocks, a warning for ETFs."""
     custom = state["settings"].get("stop_pct", {})
+    breakeven_off = set(state["settings"].get("breakeven_alert_off", []))
     for p in positions:
+        p["breakeven_alert"] = p["symbol"] not in breakeven_off
         try:
             bars = market.get_bars(p["symbol"], "1d")
             p["stop"] = trailing_stop(bars, is_etf(p["symbol"], config), custom.get(p["symbol"]),
@@ -109,6 +111,7 @@ def attach_stops(positions, state, market, config):
 
 class StopIn(BaseModel):
     pct: Optional[float] = Field(default=None, gt=0, lt=100)   # None = back to the volatility default
+    breakeven_alert: Optional[bool] = None                     # None = leave as it is
 
 
 @router.put("/stops/{symbol}")
@@ -122,6 +125,10 @@ def set_stop(symbol: str, item: StopIn):
         else:
             stops[sym] = item.pct
         s["settings"]["stop_pct"] = stops
+        if item.breakeven_alert is not None:
+            off = set(s["settings"].get("breakeven_alert_off", []))
+            (off.discard if item.breakeven_alert else off.add)(sym)
+            s["settings"]["breakeven_alert_off"] = sorted(off)
     mutate(apply)
     return {"status": "success"}
 

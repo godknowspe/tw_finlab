@@ -90,8 +90,19 @@ def _start_stop_alerts(store: StateStore, publisher: bool, explicit_state: str):
         return list(replay(store.snapshot()["trades"]).open_positions())
 
     def check():
-        state, syms = store.snapshot(), holdings()
-        return (_export_stops(state, syms) if syms else {}), {s: currency_of(s) for s in syms}
+        from src.services.stop_alerts import breakeven_checks, combine
+        state = store.snapshot()
+        ledger = replay(state["trades"])
+        positions = ledger.open_positions()
+        syms = list(positions)
+        if not syms:
+            return {}, {}
+        trailing = _export_stops(state, syms)
+        # Break-even uses the same live prices as the trailing stop (`last` of each stop line).
+        prices = {s: st["last"] for s, st in trailing.items() if st}
+        breakeven = breakeven_checks({s: {"break_even": positions[s].break_even, "last": prices.get(s)} for s in syms},
+                                     disabled=set(state["settings"].get("breakeven_alert_off", [])))
+        return combine(trailing, breakeven), {s: currency_of(s) for s in syms}
 
     return StopAlertWorker(check, send,
                            load=lambda: config_call(lambda c: c.get_config(STATE_KEY, "")),
