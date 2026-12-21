@@ -110,6 +110,82 @@ def _start_stop_alerts(store: StateStore, publisher: bool, explicit_state: str):
                            markets=lambda: {market_of(s) for s in holdings()})
 
 
+def _notify_secrets(explicit_state: str):
+    import json
+    path = os.environ.get("PORTFOLIO_NOTIFY_SECRETS") or (os.path.join(os.path.dirname(explicit_state), "notify", "secrets.json") if explicit_state else "")
+    try:
+        return json.loads(open(path).read()) if path else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _start_telegram_bot(store: StateStore, publisher: bool, explicit_state: str, alerts):
+    """The ledger bot (/buy, /sell, /sync, /trades, /stops), on the publishing host only, so
+    two hosts never act on the same command. It polls Telegram; nothing listens on the network."""
+    import threading
+    from src.api.shioaji_api import ShioajiClient
+    from src.data.models import get_engine, get_session
+    from src.services.config_service import ConfigService
+    from src.services.quote_service import session_dead, shioaji_api_if_enabled
+    from src.services.telegram_bot import LedgerBot, TelegramClient
+    if not publisher:
+        return None
+    s = _notify_secrets(explicit_state)
+    if not (s.get("telegram_bot_token") and s.get("telegram_chat_id")):
+        logger.warning("Telegram bot off: no telegram_bot_token/telegram_chat_id in the notifier secrets.json")
+        return None
+    if str(s["telegram_chat_id"]).startswith("-"):
+        # Group and channel ids are negative: every member could then change the ledger.
+        logger.warning("Telegram bot off: telegram_chat_id is a group or channel; it must be a private chat")
+        return None
+
+    def broker_positions():
+        import shioaji as sj
+        from src.api.shioaji_api import fetch_shioaji_positions
+        for attempt in (1, 2):
+            db = get_session(get_engine())
+            try:
+                api = shioaji_api_if_enabled(ConfigService(db))
+            finally:
+                db.close()
+            if api is None:
+                raise RuntimeError("Realtime 來源不是 Shioaji，或 Shioaji 登入失敗")
+            try:
+                return {p["symbol"]: (p["shares"], p["avg_cost"]) for p in fetch_shioaji_positions(api)}
+            except Exception as e:
+                if attempt == 2 or not session_dead(e):
+                    raise
+                ShioajiClient().reset(api)
+
+    def stops_text():
+        from src.domain.ledger import replay
+        from src.services.stop_alerts import breakeven_checks
+        state = store.snapshot()
+        positions = replay(state["trades"]).open_positions()
+        if not positions:
+            return "目前沒有持股"
+        trailing = _export_stops(state, list(positions))
+        prices = {k: v["last"] for k, v in trailing.items() if v}
+        be = breakeven_checks({k: {"break_even": p.break_even, "last": prices.get(k)} for k, p in positions.items()})
+        lines = []
+        for sym in positions:
+            st = trailing.get(sym)
+            if not st:
+                lines.append(f"{sym}：沒有停損資料")
+                continue
+            label = "警示" if st["kind"] == "warning" else "停損"
+            line = f"{'⛔' if st['triggered'] else '•'} {sym} 現價 {st['last']:,.2f}｜{label} {st['stop_price']:,.2f}（{st['distance_pct']:+.1f}%）"
+            if sym in be:
+                line += f"｜兩平 {be[sym]['stop_price']:,.2f}（{be[sym]['distance_pct']:+.1f}%）"
+            lines.append(line)
+        return "各持股離停損線與兩平價：\n" + "\n".join(lines)
+
+    bot = LedgerBot(TelegramClient(s["telegram_bot_token"]), owner_chat=s["telegram_chat_id"], store=store,
+                    broker_positions=broker_positions, stops_text=stops_text)
+    threading.Thread(target=bot.run_forever, name="telegram-bot", daemon=True).start()
+    return bot
+
+
 def _build_state() -> StateStore:
     """Load and validate state (after a fast-forward pull of the data repo, if configured),
     then start the git sync loop and the export worker.
@@ -141,6 +217,9 @@ def _build_state() -> StateStore:
     alerts = _start_stop_alerts(store, publisher, explicit)
     if alerts:
         deps._status.update(alerts=lambda: alerts.status)
+    bot = _start_telegram_bot(store, publisher, explicit, alerts)
+    if bot:
+        deps._status.update(bot=lambda: bot.status)
     if store.is_fresh:
         # A default state must never replace the remote holdings backup.
         logger.warning("Skipping startup export: no saved state yet.")

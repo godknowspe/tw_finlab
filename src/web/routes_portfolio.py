@@ -12,12 +12,12 @@ from src.domain.ledger import replay, trade_sort_key, validate_trades
 from src.domain.risk import REBUY_WINDOW, round_trips, trailing_stop
 from src.domain.symbols import canonical_symbol, currency_of, market_of
 from src.domain.valuation import historical_roi, value_positions
-from src.schemas.state import normalize_timestamp
 from src.services.config_service import ConfigService
 from src.services.fx_service import FX_SYMBOL, get_usd_twd
 from src.services.instrument_service import adjusted_closes, is_etf
 from src.services.market_data import MarketDataService
 from src.services.quote_service import get_quotes, shioaji_api_if_enabled
+from src.services import trades as trade_service
 from src.services.state_store import StateConflictError
 from src.web import deps
 from src.web.analysis import calculate_trade_analysis
@@ -189,33 +189,26 @@ def del_watchlist(symbol: str):
     return {"status": "success"}
 
 
+def _trade_call(fn, *args, **kwargs):
+    try:
+        return fn(deps.state(), *args, **kwargs)
+    except trade_service.TradeError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except trade_service.TradeNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except StateConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
 @router.post("/trades")
 def add_trade(item: TradeIn):
-    sym = canonical_symbol(item.symbol)
-    try:
-        ts = normalize_timestamp(item.timestamp)
-    except ValueError as e:
-        raise HTTPException(status_code=422, detail=f"invalid timestamp: {e}")
-
-    def apply(s):
-        trade = item.model_dump()
-        trade.update(symbol=sym, timestamp=ts, currency=currency_of(sym), uid=str(uuid.uuid4()),
-                     id=max([t["id"] for t in s["trades"]], default=0) + 1)
-        s["trades"].append(trade)
-    _commit_trades(apply)
+    _trade_call(trade_service.add_trade, **item.model_dump())
     return {"status": "success"}
 
 
 @router.delete("/trades/{uid}")
 def del_trade(uid: str):
-    # By uid: `id` numbers can repeat after another host's trades are merged in, so deleting
-    # by number from a page that has not refreshed could remove a different trade.
-    def apply(s):
-        before = len(s["trades"])
-        s["trades"] = [t for t in s["trades"] if t["uid"] != uid]
-        if len(s["trades"]) == before:
-            raise HTTPException(status_code=404, detail="trade not found (it may have been deleted on another host)")
-    _commit_trades(apply)
+    _trade_call(trade_service.delete_trade, uid)
     return {"status": "success"}
 
 

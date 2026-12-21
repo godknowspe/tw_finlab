@@ -76,6 +76,17 @@ Describes, never predicts. Trend = up/down/mixed from close vs the 50/200-day av
 - `/api/round-trips`: a trip starts at any sell, accumulates later sells until the same number of shares is bought back (extra shares are a new buy); not bought back within 60 sessions = `reduction`; unfinished = `open`, marked at the last close. Result vs holding includes recorded fees, or TW estimates (0.1425% each side, 0.3%/0.1% tax) when none were entered.
 - `/api/dip-backtest/{symbol}`: same monthly money for all strategies on dividend-adjusted closes fetched directly (not the raw-price cache); compares invest-now, dip buying from a reserve, and idle reserve.
 
+### Telegram ledger bot (`src/services/telegram_bot.py`, started by `server.py` `_start_telegram_bot`)
+`/buy`, `/sell`, `/sync`, `/trades`, `/stops` from Telegram, so the ledger can be changed away from this host. It long-polls `getUpdates`, so the server stays bound to localhost. Safety rules, all tested in `tests/test_telegram_bot.py`:
+- Only the owner chat (`telegram_chat_id` in the notifier secrets) is served; others get no reply. The bot refuses to start if that id is a group or channel (negative).
+- It runs only on the publishing host.
+- Nothing is written until the owner presses Confirm. A confirmation is a random token valid for 15 min and single use; a command older than 10 min is shown with a warning.
+- Writes go through `src/services/trades.py`, the same add/delete code as the web API (`_trade_call` maps its errors to 422/404/409), so the ledger checks apply. An oversell is refused before any button is shown, and again on confirm in case the ledger changed meanwhile.
+- Without a date, a trade is stamped "now" in the exchange's own time (New York for US symbols), because the ledger stores exchange-local time.
+- TW fee/tax are estimated (`estimate_costs`: 0.1425% floored, NT$20 minimum, 0.3%/0.1% tax on sells); US (Firstrade) is commission-free.
+- `/sync` compares Shioaji positions with the ledger (TW only; the old "today's orders" sync never imported a trade) and proposes each difference as its own confirmable trade, priced at the broker's average cost. A sale's price is unknown, so the bot asks for a `/sell` instead of guessing.
+- The token is in every request URL, so URLs and request errors are never logged.
+
 ### Backtest
 `src/engine/backtest.py`: single-symbol, long-only; a signal on bar i fills at bar i+1 open; TW costs (0.1425% min NT$20, 0.3% tax / 0.1% for `00*` ETFs, 1000-share lots, NT$1M) vs US (no costs, 1-share lots, US$30k); returns are measured from initial cash. Strategies register by name in `STRATEGIES` in `src/engine/strategies.py`.
 
